@@ -3,10 +3,12 @@ package com.example.floodmonitor.service;
 import com.example.floodmonitor.model.Station;
 import com.example.floodmonitor.model.Status;
 import com.example.floodmonitor.model.WarningLevel;
+import com.example.floodmonitor.repository.MeasurementRepository;
+import com.example.floodmonitor.repository.StationRepository;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.http.HttpStatus;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
@@ -14,14 +16,12 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 @Service
 public class SimulationService {
@@ -34,55 +34,77 @@ public class SimulationService {
     private static final String[] STATION_RIVERS = {
         "Donau", "Donau", "Salzach", "Mur", "Inn"
     };
+    private static final double[][] LOCATIONS = {
+        {48.2082, 16.3738}, {48.3069, 14.2858}, {47.8095, 13.0550},
+        {47.0707, 15.4395}, {47.2692, 11.4041}
+    };
 
     private final Random random = new Random();
+    private final List<Consumer<Station>> measurementListeners = new CopyOnWriteArrayList<>();
     @Value("${simulation.enabled:true}")
     private boolean simulationEnabled;
 
-    private final List<Station> stations = generateStations();
-    private final Map<String, Deque<Station>> stationHistory = initializeStationHistory();
+    private final StationRepository stationRepository;
+    private final MeasurementRepository measurementRepository;
 
-    private static final int MAX_HISTORY_PER_STATION = 1000;
-
-    private Map<String, Deque<Station>> initializeStationHistory() {
-        Map<String, Deque<Station>> history = new HashMap<>();
-        for (Station station : stations) {
-            Deque<Station> measurements = new ArrayDeque<>();
-            measurements.addLast(copyStation(station));
-            history.put(station.getId(), measurements);
-        }
-        return history;
+    public SimulationService(StationRepository stationRepository,
+                             MeasurementRepository measurementRepository) {
+        this.stationRepository = stationRepository;
+        this.measurementRepository = measurementRepository;
+        List<Station> initialStations = generateStations();
+        stationRepository.saveAll(initialStations);
+        initialStations.forEach(station -> measurementRepository.initializeHistory(
+                station.getId(), copyStation(station)));
     }
 
     private Station copyStation(Station station) {
-        Station copy = new Station(
-                station.getId(),
-                station.getStationName(),
-                station.getTimestamp(),
-                station.getWaterLevel(),
-                station.getWaterTemperature(),
-                station.getUnit(),
-                station.getWaterflow(),
-                station.getDischarge(),
-                station.getBatteryLevel(),
-                station.getPrecipitation(),
-                station.getStatus(),
-                station.getWarningLevel()
-        );
-        copy.setRiver(station.getRiver());
-        return copy;
+        synchronized (station) {
+            Station copy = new Station(
+                    station.getId(),
+                    station.getStationName(),
+                    station.getTimestamp(),
+                    station.getWaterLevel(),
+                    station.getWaterTemperature(),
+                    station.getUnit(),
+                    station.getWaterflow(),
+                    station.getDischarge(),
+                    station.getBatteryLevel(),
+                    station.getPrecipitation(),
+                    station.getStatus(),
+                    station.getWarningLevel()
+            );
+            copy.setAirTemperature(station.getAirTemperature());
+            copy.setRiver(station.getRiver());
+            copy.setLatitude(station.getLatitude());
+            copy.setLongitude(station.getLongitude());
+            copy.setNormalWaterLevel(station.getNormalWaterLevel());
+            copy.setWarningWaterLevel(station.getWarningWaterLevel());
+            copy.setCriticalWaterLevel(station.getCriticalWaterLevel());
+            return copy;
+        }
     }
 
     private void recordMeasurement(Station station) {
-        Deque<Station> measurements = stationHistory.computeIfAbsent(
-                station.getId(), key -> new ArrayDeque<>()
-        );
-        synchronized (measurements) {
-            measurements.addLast(copyStation(station));
-            if (measurements.size() > MAX_HISTORY_PER_STATION) {
-                measurements.removeFirst();
+        Station snapshot;
+        synchronized (station) {
+            snapshot = copyStation(station);
+        }
+        measurementRepository.save(station.getId(), snapshot);
+        for (Consumer<Station> listener : measurementListeners) {
+            try {
+                listener.accept(copyStation(snapshot));
+            } catch (RuntimeException ignored) {
+                // A failed subscriber must not interrupt measurement generation.
             }
         }
+    }
+
+    public void addMeasurementListener(Consumer<Station> listener) {
+        measurementListeners.add(listener);
+    }
+
+    public void removeMeasurementListener(Consumer<Station> listener) {
+        measurementListeners.remove(listener);
     }
 
     public List<Station> generateStations() {
@@ -95,6 +117,11 @@ public class SimulationService {
             station.setId(String.valueOf(i + 1));
             station.setStationName(STATION_NAMES[i]);
             station.setRiver(STATION_RIVERS[i]);
+            station.setLatitude(LOCATIONS[i][0]);
+            station.setLongitude(LOCATIONS[i][1]);
+            station.setNormalWaterLevel(100.0);
+            station.setWarningWaterLevel(350.0);
+            station.setCriticalWaterLevel(450.0);
             station.setTimestamp(timestamp);
 
             station.setWaterLevel(
@@ -103,6 +130,10 @@ public class SimulationService {
 
             station.setWaterTemperature(
                     Math.round((4.0 + random.nextDouble() * 16.0) * 10.0) / 10.0
+            );
+
+            station.setAirTemperature(
+                    Math.round((-5.0 + random.nextDouble() * 35.0) * 10.0) / 10.0
             );
 
             station.setUnit("m");
@@ -133,66 +164,65 @@ public class SimulationService {
         return stations;
     }
 
-    @Scheduled(fixedRate = 1000)
+    @Scheduled(fixedRateString = "${simulation.interval:10000}")
     public List<Station> simulateStations() {
         if (!simulationEnabled) {
-            return stations;
+            return getAllStations();
         }
 
-        for (Station station : stations) {
+        return generateMeasurements();
+    }
 
-            // Deaktivierte oder ausgefallene Stationen überspringen
-            if (station.getStatus() == Status.INACTIVE ||
-                    station.getStatus() == Status.FAILED) {
-                continue;
-            }
+    public List<Station> generateMeasurements() {
+        for (Station station : stationRepository.findAll()) {
+            synchronized (station) {
+                if (station.getStatus() == Status.INACTIVE
+                        || station.getStatus() == Status.FAILED
+                        || station.getStatus() == Status.MAINTENANCE) {
+                    continue;
+                }
 
-            // Zeitstempel aktualisieren
-            station.setTimestamp(
-                    LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
-            );
+                station.setTimestamp(
+                        LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
 
-            // Akkustand zwischen 0 und 100 halten
-            double batteryLevel = station.getBatteryLevel() - 0.1;
-            batteryLevel = Math.max(0, Math.min(100, batteryLevel));
-            station.setBatteryLevel(batteryLevel);
+                double batteryLevel = station.getBatteryLevel() - 0.1;
+                batteryLevel = Math.max(0, Math.min(100, batteryLevel));
+                station.setBatteryLevel(batteryLevel);
 
-            // 5. Bei niedrigem Akkustand eventuell Wartung erforderlich
-            if (batteryLevel < 10) {
-                station.setStatus(Status.MAINTENANCE);
+                if (batteryLevel < 10) {
+                    station.setStatus(Status.MAINTENANCE);
+                    updateWarningLevel(station);
+                    recordMeasurement(station);
+                    continue;
+                }
+
+                double waterLevel = station.getWaterLevel();
+                waterLevel += (random.nextDouble() * 2 - 1) * 0.01;
+                if (station.getPrecipitation() > 10) {
+                    waterLevel += 0.05;
+                }
+                station.setPrecipitation(Math.max(0, Math.min(20,
+                        station.getPrecipitation() + (random.nextDouble() * 2 - 1) * 0.5)));
+
+                waterLevel = Math.max(0, waterLevel);
+                station.setWaterLevel(waterLevel);
+                station.setWaterflow(waterLevel * 2);
+                station.setDischarge(station.getWaterflow());
+
+                double waterTemperature = station.getWaterTemperature();
+                waterTemperature += (random.nextDouble() * 2 - 1) * 0.01;
+                station.setWaterTemperature(waterTemperature);
+
+                double airTemperature = station.getAirTemperature();
+                airTemperature += (random.nextDouble() * 2 - 1) * 0.1;
+                station.setAirTemperature(airTemperature);
+
                 updateWarningLevel(station);
                 recordMeasurement(station);
-                continue;
             }
-
-            // Wasserstand abhängig vom Niederschlag verändern
-            double waterLevel = station.getWaterLevel();
-
-            // Kleine, kontinuierliche Schwankungen
-            waterLevel += (random.nextDouble() * 2 - 1) * 0.01;
-
-            // Starker Niederschlag erhöht den Wasserstand tendenziell
-            if (station.getPrecipitation() > 10) {
-                waterLevel += 0.05;
-            }
-
-            // Wasserstand darf nicht negativ sein
-            waterLevel = Math.max(0, waterLevel);
-            station.setWaterLevel(waterLevel);
-
-            // Höherer Wasserstand bedeutet höhere Durchflussmenge
-            station.setWaterflow(waterLevel * 2);
-
-            // Wassertemperatur leicht verändern
-            double temperature = station.getWaterTemperature();
-            temperature += (random.nextDouble() * 2 - 1) * 0.01;
-            station.setWaterTemperature(temperature);
-
-            updateWarningLevel(station);
-            recordMeasurement(station);
         }
 
-        return stations;
+        return getAllStations();
     }
 
     public List<Station> addStation(Station station) {
@@ -200,23 +230,22 @@ public class SimulationService {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST, "Station and station ID are required");
         }
-        if (getStationById(station.getId()).isPresent()) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT, "Station " + station.getId() + " already exists");
+        synchronized (stationRepository) {
+            if (getStationById(station.getId()).isPresent()) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT, "Station " + station.getId() + " already exists");
+            }
+            updateWarningLevel(station);
+            Station storedStation = copyStation(station);
+            measurementRepository.initializeHistory(storedStation.getId(), copyStation(storedStation));
+            stationRepository.saveIfAbsent(storedStation);
         }
-
-        updateWarningLevel(station);
-        stations.add(station);
-        Deque<Station> measurements = new ArrayDeque<>();
-        measurements.addLast(copyStation(station));
-        stationHistory.put(station.getId(), measurements);
-        return stations;
+        return getAllStations();
     }
 
     public Optional<Station> getStationById(String id) {
-        return stations.stream()
-            .filter(s -> s.getId().equals(id))
-            .findFirst();
+        return stationRepository.findById(id)
+                .map(this::copyStation);
     }
 
     public Optional<List<Station>> getStationHistoricalData(String id) {
@@ -234,30 +263,28 @@ public class SimulationService {
         if (fromTime != null && toTime != null && fromTime.isAfter(toTime)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "'from' must be before or equal to 'to'");
         }
-        if (limit != null && (limit < 1 || limit > MAX_HISTORY_PER_STATION)) {
+        if (limit != null && (limit < 1 || limit > MeasurementRepository.MAX_HISTORY_PER_STATION)) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "'limit' must be between 1 and " + MAX_HISTORY_PER_STATION
+                    "'limit' must be between 1 and " + MeasurementRepository.MAX_HISTORY_PER_STATION
             );
         }
 
-        Deque<Station> measurements = stationHistory.get(id);
-        synchronized (measurements) {
-            List<Station> matchingMeasurements = measurements.stream()
-                    .filter(measurement -> {
-                        LocalDateTime timestamp = parseFilterTime(measurement.getTimestamp());
-                        return (fromTime == null || !timestamp.isBefore(fromTime))
-                                && (toTime == null || !timestamp.isAfter(toTime));
-                    })
-                    .map(this::copyStation)
-                    .toList();
+        List<Station> measurements = measurementRepository.findByStationId(id).orElse(List.of());
+        List<Station> matchingMeasurements = measurements.stream()
+                .filter(measurement -> {
+                    LocalDateTime timestamp = parseFilterTime(measurement.getTimestamp());
+                    return (fromTime == null || !timestamp.isBefore(fromTime))
+                            && (toTime == null || !timestamp.isAfter(toTime));
+                })
+                .map(this::copyStation)
+                .toList();
 
-            if (limit != null && matchingMeasurements.size() > limit) {
-                matchingMeasurements = matchingMeasurements.subList(
-                        matchingMeasurements.size() - limit, matchingMeasurements.size());
-            }
-            return Optional.of(matchingMeasurements);
+        if (limit != null && matchingMeasurements.size() > limit) {
+            matchingMeasurements = matchingMeasurements.subList(
+                    matchingMeasurements.size() - limit, matchingMeasurements.size());
         }
+        return Optional.of(matchingMeasurements);
     }
 
     private LocalDateTime parseFilterTime(String value) {
@@ -282,22 +309,22 @@ public class SimulationService {
         }
     }
     public Integer getStationsCount() {
-        return STATION_NAMES.length;
+        return stationRepository.count();
     }
 
     public int getStationAlertsCount() {
-        return (int) stations.stream()
+        return (int) getAllStations().stream()
                 .filter(station -> station.getWarningLevel() == WarningLevel.WARNING
                         || station.getWarningLevel() == WarningLevel.CRITICAL)
                 .count();
     }
 
     public List<Station> getAllStations() {
-        return stations;
+        return stationRepository.findAll().stream().map(this::copyStation).toList();
     }
 
     public List<Station> getStations(String river, Boolean isActive, WarningLevel warningLevel) {
-        return stations.stream()
+        return getAllStations().stream()
                 .filter(station -> river == null || river.isBlank()
                         || (station.getRiver() != null && station.getRiver().equalsIgnoreCase(river)))
                 .filter(station -> isActive == null
@@ -309,16 +336,11 @@ public class SimulationService {
     public void updateWarningLevel(Station station) {
         WarningLevel warningLevel = WarningLevel.NORMAL;
 
-        if (station.getWaterLevel() >= 4.5 ||
-                station.getBatteryLevel() < 10 ||
-                station.getWaterflow() >= 8) {
-
+        double criticalThreshold = station.getCriticalWaterLevel() / 100.0;
+        double warningThreshold = station.getWarningWaterLevel() / 100.0;
+        if (station.getWaterLevel() >= criticalThreshold) {
             warningLevel = WarningLevel.CRITICAL;
-
-        } else if (station.getWaterLevel() >= 3.5 ||
-                station.getBatteryLevel() < 20 ||
-                station.getWaterflow() >= 5) {
-
+        } else if (station.getWaterLevel() >= warningThreshold) {
             warningLevel = WarningLevel.WARNING;
         }
 

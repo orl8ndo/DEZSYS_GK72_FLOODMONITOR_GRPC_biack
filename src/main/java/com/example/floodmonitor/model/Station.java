@@ -4,9 +4,15 @@ public class Station {
     private String id;
     private String stationName;
     private String river;
+    private double latitude;
+    private double longitude;
+    private double normalWaterLevel = 100.0;
+    private double warningWaterLevel = 350.0;
+    private double criticalWaterLevel = 450.0;
     private String timestamp;
     private double waterLevel;
     private double waterTemperature;
+    private double airTemperature;
     private String unit;
     private double waterflow;
     private double discharge;
@@ -38,12 +44,24 @@ public class Station {
     public void setStationName(String stationName) { this.stationName = stationName; }
     public String getRiver() { return river; }
     public void setRiver(String river) { this.river = river; }
+    public double getLatitude() { return latitude; }
+    public void setLatitude(double latitude) { this.latitude = latitude; }
+    public double getLongitude() { return longitude; }
+    public void setLongitude(double longitude) { this.longitude = longitude; }
+    public double getNormalWaterLevel() { return normalWaterLevel; }
+    public void setNormalWaterLevel(double normalWaterLevel) { this.normalWaterLevel = normalWaterLevel; }
+    public double getWarningWaterLevel() { return warningWaterLevel; }
+    public void setWarningWaterLevel(double warningWaterLevel) { this.warningWaterLevel = warningWaterLevel; }
+    public double getCriticalWaterLevel() { return criticalWaterLevel; }
+    public void setCriticalWaterLevel(double criticalWaterLevel) { this.criticalWaterLevel = criticalWaterLevel; }
     public String getTimestamp() { return timestamp; }
     public void setTimestamp(String timestamp) { this.timestamp = timestamp; }
     public double getWaterLevel() { return waterLevel; }
     public void setWaterLevel(double waterLevel) { this.waterLevel = waterLevel; }
     public double getWaterTemperature() { return waterTemperature; }
     public void setWaterTemperature(double waterTemperature) { this.waterTemperature = waterTemperature; }
+    public double getAirTemperature() { return airTemperature; }
+    public void setAirTemperature(double airTemperature) { this.airTemperature = airTemperature; }
     public String getUnit() { return unit; }
     public void setUnit(String unit) { this.unit = unit; }
     public double getWaterflow() { return waterflow; }
